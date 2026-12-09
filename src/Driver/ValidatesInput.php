@@ -85,7 +85,7 @@ trait ValidatesInput
      * A decoder such as ImageMagick picks its coder from the content itself:
      * without this check, an SVG, MVG, MSL or "text:" payload uploaded under
      * an image name would reach coders able to read local files or fetch
-     * URLs. Accepted: JPEG, PNG, GIF, WebP, BMP, TIFF and the ISO base media
+     * URLs. Accepted: JPEG, PNG, GIF, WebP, BMP, TIFF, JPEG XL and the ISO base media
      * file format ("ftyp" box: AVIF, HEIC).
      *
      * @throws ImageLoadException When the signature is not recognised.
@@ -100,6 +100,8 @@ trait ValidatesInput
             'BM',                  // BMP
             "II*\x00",             // TIFF, little-endian
             "MM\x00*",             // TIFF, big-endian
+            "\xFF\x0A",            // JPEG XL, naked codestream
+            "\x00\x00\x00\x0CJXL \x0D\x0A\x87\x0A", // JPEG XL, ISO BMFF container
         ];
 
         foreach ($signatures as $signature) {
@@ -116,7 +118,7 @@ trait ValidatesInput
         }
 
         throw new ImageLoadException(
-            'The data is not a supported raster image (JPEG, PNG, GIF, WebP, BMP, TIFF, AVIF or HEIC).'
+            'The data is not a supported raster image (JPEG, PNG, GIF, WebP, BMP, TIFF, JPEG XL, AVIF or HEIC).'
         );
     }
 }

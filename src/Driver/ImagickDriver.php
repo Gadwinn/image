@@ -30,7 +30,7 @@ use Psr\Http\Message\StreamInterface;
  * Implements the full {@see DriverInterface} contract using PHP's Imagick extension
  * (ext-imagick). Requires PHP >= 8.2 with ext-imagick enabled.
  *
- * Supported formats: JPEG, PNG, GIF, WebP, AVIF, TIFF, HEIC, BMP (availability
+ * Supported formats: JPEG, PNG, GIF, WebP, AVIF, TIFF, HEIC, JXL, BMP (availability
  * depends on the ImageMagick build).
  *
  * Animation: a multi-frame image is coalesced when loaded (every frame becomes a
@@ -109,7 +109,7 @@ final class ImagickDriver implements DriverInterface, DriverAvailabilityInterfac
         'crop', 'trim',
         'rotate', 'flip',
         'blur', 'sharpen', 'brightness', 'contrast', 'grayscale', 'negate', 'sepia', 'emboss',
-        'toJpeg', 'toPng', 'toWebp', 'toAvif', 'toGif', 'toBmp', 'toTiff', 'toHeic', 'toFormat',
+        'toJpeg', 'toPng', 'toWebp', 'toAvif', 'toGif', 'toBmp', 'toTiff', 'toHeic', 'toJxl', 'toFormat',
         'watermark', 'text', 'rect', 'ellipse', 'line', 'arc',
         'getWidth', 'getHeight', 'getFormat', 'getExif', 'getIptc', 'stripMetadata',
         'getFrameCount', 'getFrames', 'getFrame', 'getFrameDelay', 'getLoopCount',
@@ -871,6 +871,21 @@ final class ImagickDriver implements DriverInterface, DriverAvailabilityInterfac
         return $this;
     }
 
+    public function toJxl(?int $quality = null): static
+    {
+        if (empty(Imagick::queryFormats('JXL'))) {
+            throw new UnsupportedFormatException(
+                'JPEG XL output is not supported by this Imagick build.'
+            );
+        }
+
+        $this->assertLossyQuality($quality, 'JXL');
+        $this->format  = Format::JXL;
+        $this->quality = $quality;
+
+        return $this;
+    }
+
     public function toFormat(Format $format, ?int $quality = null): static
     {
         return match ($format) {
@@ -882,6 +897,7 @@ final class ImagickDriver implements DriverInterface, DriverAvailabilityInterfac
             Format::BMP  => $this->toBmp($quality),
             Format::TIFF => $this->toTiff($quality),
             Format::HEIC => $this->toHeic($quality),
+            Format::JXL  => $this->toJxl($quality),
             default      => throw new UnsupportedFormatException(
                 sprintf('Format "%s" is not supported by the Imagick driver.', $format->value)
             ),
@@ -1469,6 +1485,7 @@ final class ImagickDriver implements DriverInterface, DriverAvailabilityInterfac
             'BMP'  => Format::BMP,
             'TIFF' => Format::TIFF,
             'HEIC' => Format::HEIC,
+            'JXL'  => Format::JXL,
         ];
 
         $cached = [];
@@ -1689,6 +1706,7 @@ final class ImagickDriver implements DriverInterface, DriverAvailabilityInterfac
             Format::BMP  => 'BMP',
             Format::TIFF => 'TIFF',
             Format::HEIC => 'HEIC',
+            Format::JXL  => 'JXL',
             default      => throw new UnsupportedFormatException(
                 sprintf('Format "%s" is not supported by the Imagick driver.', $format->value)
             ),
