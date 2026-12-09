@@ -1292,8 +1292,19 @@ final class ImagickDriverTest extends TestCase
         }
     }
 
-    // =========================================================================
-    // text — validation
+    public function testToJxlThrowsWhenUnsupportedOrSetsFormatWhenSupported(): void
+    {
+        $driver = $this->loaded();
+
+        if (empty(Imagick::queryFormats('JXL'))) {
+            $this->expectException(UnsupportedFormatException::class);
+            $driver->toJxl();
+        } else {
+            $driver->toJxl(80);
+            self::assertSame(Format::JXL, $driver->getFormat());
+            self::assertTrue($driver->supportsFormat(Format::JXL));
+        }
+    }
     // =========================================================================
 
     public function testTextThrowsOnInvalidFontSize(): void
@@ -1613,6 +1624,25 @@ final class ImagickDriverTest extends TestCase
         $this->expectExceptionMessage('not a supported raster image');
 
         (new ImagickDriver())->fromString($svg);
+    }
+
+    public function testJpegXlSignaturesPassTheRasterCheck(): void
+    {
+        $payloads = [
+            "\xFF\x0A" . 'not a real codestream',
+            "\x00\x00\x00\x0CJXL \x0D\x0A\x87\x0A" . 'not a real container',
+        ];
+
+        foreach ($payloads as $payload) {
+            try {
+                (new ImagickDriver())->fromString($payload);
+            } catch (ImageLoadException $e) {
+                // The decoder may reject the junk body, but not the signature.
+                self::assertStringNotContainsString('not a supported raster image', $e->getMessage());
+            }
+        }
+
+        $this->addToAssertionCount(1);
     }
 
     public function testFromFileAppliesTheSameSignatureCheck(): void

@@ -27,7 +27,7 @@ use Psr\Http\Message\StreamInterface;
  * extension. Requires PHP >= 8.2 with `ext-gd` enabled.
  *
  * Supported formats: JPEG, PNG, GIF, WebP (if compiled), AVIF (PHP 8.1+), BMP (PHP 7.2+).
- * Not supported: TIFF, HEIC (throw {@see UnsupportedFormatException}).
+ * Not supported: TIFF, HEIC, JXL (throw {@see UnsupportedFormatException}).
  * Animation: GD only handles single frames; multi-frame methods throw
  * {@see UnsupportedOperationException}.
  * EXIF: readable for JPEG on load; writing throws {@see UnsupportedOperationException}.
@@ -790,6 +790,11 @@ final class GDDriver implements DriverInterface, DriverAvailabilityInterface
         throw new UnsupportedFormatException('HEIC output is not supported by the GD driver.');
     }
 
+    public function toJxl(?int $quality = null): static
+    {
+        throw new UnsupportedFormatException('JPEG XL output is not supported by the GD driver.');
+    }
+
     public function toFormat(Format $format, ?int $quality = null): static
     {
         return match ($format) {
@@ -801,6 +806,7 @@ final class GDDriver implements DriverInterface, DriverAvailabilityInterface
             Format::BMP  => $this->toBmp($quality),
             Format::TIFF => $this->toTiff($quality),
             Format::HEIC => $this->toHeic($quality),
+            Format::JXL  => $this->toJxl($quality),
             default      => throw new UnsupportedFormatException(
                 sprintf('Format "%s" is not supported by the GD driver.', $format->value)
             ),

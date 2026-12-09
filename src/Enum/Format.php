@@ -30,6 +30,7 @@ enum Format: string
     case WBMP = 'image/vnd.wap.wbmp';
     case XBM  = 'image/xbm';
     case JP2  = 'image/jp2';
+    case JXL  = 'image/jxl';
 
     // -------------------------------------------------------------------------
     // Extension → Format map (multiple extensions may map to the same format)
@@ -53,6 +54,7 @@ enum Format: string
         'jpx'  => self::JP2,
         'jpf'  => self::JP2,
         'j2k'  => self::JP2,
+        'jxl'  => self::JXL,
     ];
 
     // -------------------------------------------------------------------------
@@ -138,6 +140,7 @@ enum Format: string
             self::WBMP => 'wbmp',
             self::XBM  => 'xbm',
             self::JP2  => 'jp2',
+            self::JXL  => 'jxl',
         };
     }
 
@@ -161,6 +164,7 @@ enum Format: string
             self::WBMP => 'WBMP',
             self::XBM  => 'XBM',
             self::JP2  => 'JPEG 2000',
+            self::JXL  => 'JPEG XL',
         };
     }
 
@@ -184,6 +188,7 @@ enum Format: string
             self::GIF,
             self::TIFF,
             self::HEIC,
+            self::JXL,
             self::ICO  => true,
             default    => false,
         };
@@ -202,6 +207,7 @@ enum Format: string
             self::GIF,
             self::WEBP,
             self::AVIF,
+            self::JXL,
             self::TIFF => true,
             default    => false,
         };
@@ -210,7 +216,7 @@ enum Format: string
     /**
      * Returns true when this format's default encoding is lossy.
      *
-     * Formats that support both modes (WebP, AVIF, JP2) return true because
+     * Formats that support both modes (WebP, AVIF, JP2, JXL) return true because
      * their default encoding pipeline is lossy.
      *
      * @return bool
@@ -223,6 +229,7 @@ enum Format: string
             self::AVIF,
             self::GIF,
             self::HEIC,
+            self::JXL,
             self::JP2  => true,
             default    => false,
         };

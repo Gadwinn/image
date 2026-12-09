@@ -640,6 +640,17 @@ final class GDDriverTest extends TestCase
         $this->loaded()->toHeic();
     }
 
+    public function testToJxlAlwaysThrowsUnsupportedFormatException(): void
+    {
+        $this->expectException(UnsupportedFormatException::class);
+        $this->loaded()->toJxl();
+    }
+
+    public function testDoesNotSupportJxlFormat(): void
+    {
+        self::assertFalse((new GDDriver())->supportsFormat(Format::JXL));
+    }
+
     public function testToFormatDelegatesToCorrectConverter(): void
     {
         $driver = $this->loaded()->toFormat(Format::PNG);

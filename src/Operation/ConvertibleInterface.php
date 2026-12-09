@@ -18,7 +18,7 @@ use G\Image\Exception\UnsupportedOperationException;
  * All methods return the same instance for fluent chaining.
  *
  * Quality semantics per format:
- *   - JPEG / WEBP / AVIF / HEIC : 1 (worst) – 100 (best); null = driver default.
+ *   - JPEG / WEBP / AVIF / HEIC / JXL : 1 (worst) – 100 (best); null = driver default.
  *   - PNG  : compression level 0 (none) – 9 (max); null = driver default (~6).
  *   - BMP  : 0 = uncompressed, 1 = RLE compressed; null = driver default.
  *   - TIFF : driver-defined (e.g. Imagick compression constants); null = driver default.
@@ -109,6 +109,16 @@ interface ConvertibleInterface
      * @throws UnsupportedOperationException When the driver does not support format conversion.
      */
     public function toHeic(?int $quality = null): static;
+
+    /**
+     * Set the output format to JPEG XL.
+     *
+     * @param int|null $quality Encoding quality 1–100, or null for driver default.
+     * @return static
+     * @throws UnsupportedFormatException    When the driver does not support JPEG XL output.
+     * @throws UnsupportedOperationException When the driver does not support format conversion.
+     */
+    public function toJxl(?int $quality = null): static;
 
     /**
      * Set the output format using a {@see Format} enum case.
