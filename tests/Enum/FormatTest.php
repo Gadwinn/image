@@ -26,6 +26,7 @@ final class FormatTest extends TestCase
         self::assertSame(Format::HEIC, Format::fromMimeType('image/heic'));
         self::assertSame(Format::BMP,  Format::fromMimeType('image/bmp'));
         self::assertSame(Format::AVIF, Format::fromMimeType('image/avif'));
+        self::assertSame(Format::JXL,  Format::fromMimeType('image/jxl'));
     }
 
     public function testFromMimeTypeIsCaseInsensitive(): void
@@ -77,6 +78,11 @@ final class FormatTest extends TestCase
         self::assertSame(Format::JP2, Format::fromExtension('j2k'));
     }
 
+    public function testFromExtensionJxl(): void
+    {
+        self::assertSame(Format::JXL, Format::fromExtension('jxl'));
+    }
+
     public function testFromExtensionThrowsOnUnknownExtension(): void
     {
         $this->expectException(UnsupportedFormatException::class);
@@ -115,6 +121,7 @@ final class FormatTest extends TestCase
         self::assertSame('wbmp', Format::WBMP->toExtension());
         self::assertSame('xbm',  Format::XBM->toExtension());
         self::assertSame('jp2',  Format::JP2->toExtension());
+        self::assertSame('jxl',  Format::JXL->toExtension());
     }
 
     // =========================================================================
@@ -135,6 +142,7 @@ final class FormatTest extends TestCase
         self::assertSame('WBMP',       Format::WBMP->label());
         self::assertSame('XBM',        Format::XBM->label());
         self::assertSame('JPEG 2000',  Format::JP2->label());
+        self::assertSame('JPEG XL',    Format::JXL->label());
     }
 
     // =========================================================================
@@ -150,6 +158,7 @@ final class FormatTest extends TestCase
         self::assertTrue(Format::TIFF->supportsTransparency());
         self::assertTrue(Format::HEIC->supportsTransparency());
         self::assertTrue(Format::ICO->supportsTransparency());
+        self::assertTrue(Format::JXL->supportsTransparency());
     }
 
     public function testSupportsTransparencyReturnsFalseForOpaqueFormats(): void
@@ -171,6 +180,7 @@ final class FormatTest extends TestCase
         self::assertTrue(Format::WEBP->supportsAnimation());
         self::assertTrue(Format::AVIF->supportsAnimation());
         self::assertTrue(Format::TIFF->supportsAnimation());
+        self::assertTrue(Format::JXL->supportsAnimation());
     }
 
     public function testSupportsAnimationReturnsFalseForStaticFormats(): void
@@ -193,6 +203,7 @@ final class FormatTest extends TestCase
         self::assertTrue(Format::GIF->isLossy());
         self::assertTrue(Format::HEIC->isLossy());
         self::assertTrue(Format::JP2->isLossy());
+        self::assertTrue(Format::JXL->isLossy());
     }
 
     public function testIsLossyReturnsFalseForLosslessFormats(): void

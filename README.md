@@ -80,9 +80,20 @@ $driver = Image::createFirstAvailable([GDDriver::class, ImagickDriver::class]);
 | HEIC   | ✗ | ✓** |
 | WBMP   | ✓* | ✗ |
 | XBM    | ✓* | ✗ |
+| JXL    | ✗ | ✓*** |
+| ICO    | ✗ | ✗ |
+| JP2    | ✗ | ✗ |
 
 `*` Availability depends on the GD build. Use `supportsFormat()` to probe at runtime.  
-`**` Requires ImageMagick compiled with the HEIC delegate.
+`**` Requires ImageMagick compiled with the HEIC delegate.  
+`***` Requires ImageMagick compiled with the JPEG XL delegate (libjxl). GD has
+no JPEG XL support yet.
+
+`ICO` and `JP2` (JPEG 2000) exist in the `Format` enum for MIME type and
+extension mapping only: neither driver reads or writes them.
+
+Extra extensions are mapped to their format: `heif` to HEIC, and `jpx`, `jpf`,
+`j2k` to JP2.
 
 ---
 
@@ -162,7 +173,7 @@ The limit also applies to the size an operation produces (`resize()`,
 ImageMagick chooses its decoder from the content of the data, and some of its
 decoders (SVG, MVG, MSL, `text:`...) can read local files or fetch URLs.
 `ImagickDriver` therefore only accepts data starting with the signature of a
-raster format (JPEG, PNG, GIF, WebP, BMP, TIFF, AVIF, HEIC) and refuses
+raster format (JPEG, PNG, GIF, WebP, BMP, TIFF, JPEG XL, AVIF, HEIC) and refuses
 anything else with an `ImageLoadException`, before ImageMagick sees it.
 Restricting the coders in ImageMagick's `policy.xml` remains a good practice
 on a server that processes uploads.
@@ -288,6 +299,7 @@ $driver->toBmp(0);         // 0 = uncompressed
 $driver->toBmp(1);         // 1 = RLE compressed
 $driver->toTiff();         // ImagickDriver only
 $driver->toHeic(85);       // ImagickDriver only, requires HEIC delegate
+$driver->toJxl(85);        // ImagickDriver only, requires JPEG XL delegate
 
 // Generic (useful when the format is a variable)
 use G\Image\Enum\Format;
@@ -497,7 +509,7 @@ Most operations are supported identically by both drivers. The exceptions:
 | Operation key         | GDDriver | ImagickDriver | Notes |
 |------------------------|:--------:|:-------------:|---|
 | `text.builtinFont`     | ✓ | ✗ | GD: `text()` with `fontPath: null` uses a built-in bitmap font. Imagick throws `UnsupportedOperationException` when `fontPath` is null — a TTF/OTF file is always required. |
-| `toTiff`, `toHeic`     | ✗ | ✓ | GD has no TIFF/HEIC encoder. |
+| `toTiff`, `toHeic`, `toJxl` | ✗ | ✓ | GD has no TIFF/HEIC/JPEG XL encoder. |
 | `addFrame`, `removeFrame`, `setFrameDelay`, `setLoopCount` | ✗ | ✓ | GD only handles single frames. |
 
 Static driver availability (before an instance exists) is a separate check:
