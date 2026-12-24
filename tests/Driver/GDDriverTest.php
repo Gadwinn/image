@@ -297,7 +297,7 @@ final class GDDriverTest extends TestCase
     public function testToStreamWritesToPsrStream(): void
     {
         $stream = $this->createMock(StreamInterface::class);
-        $stream->expects(self::once())->method('write')->willReturn(0);
+        $stream->expects(self::once())->method('write')->willReturnCallback(strlen(...));
 
         $this->loaded()->toPng()->toStream($stream);
     }

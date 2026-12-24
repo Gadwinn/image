@@ -98,6 +98,9 @@ interface MetadataInterface
      * Useful before publishing images to avoid leaking sensitive information
      * (GPS coordinates, camera model, author, etc.).
      *
+     * What the metadata say about the display (orientation, colour profile) is
+     * applied to the pixels first: the dimensions may be swapped.
+     *
      * @return static
      * @throws UnsupportedOperationException When the driver does not support metadata removal.
      */

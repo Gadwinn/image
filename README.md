@@ -78,8 +78,8 @@ $driver = Image::createFirstAvailable([GDDriver::class, ImagickDriver::class]);
 | BMP    | ✓* | ✓ |
 | TIFF   | ✗ | ✓ |
 | HEIC   | ✗ | ✓** |
-| WBMP   | ✓* | ✗ |
-| XBM    | ✓* | ✗ |
+| WBMP   | ✗ | ✗ |
+| XBM    | ✗ | ✗ |
 | JXL    | ✗ | ✓*** |
 | ICO    | ✗ | ✗ |
 | JP2    | ✗ | ✗ |
@@ -89,7 +89,7 @@ $driver = Image::createFirstAvailable([GDDriver::class, ImagickDriver::class]);
 `***` Requires ImageMagick compiled with the JPEG XL delegate (libjxl). GD has
 no JPEG XL support yet.
 
-`ICO` and `JP2` (JPEG 2000) exist in the `Format` enum for MIME type and
+`ICO`, `JP2` (JPEG 2000), `WBMP` and `XBM` exist in the `Format` enum for MIME type and
 extension mapping only: neither driver reads or writes them.
 
 Extra extensions are mapped to their format: `heif` to HEIC, and `jpx`, `jpf`,
@@ -114,9 +114,8 @@ $driver->fromBlank(400, 300, Color::fromHex('#1a1a2e'));
 // From a filesystem path
 $driver->fromFile('/path/to/image.jpg');
 
-// From a URL (http and https only: file://, php://... are refused)
+// From a URL (see "Images from a URL" below)
 $driver->fromUrl('https://example.com/photo.jpg');
-
 // From a raw binary string
 $driver->fromString(file_get_contents('/path/to/image.png'));
 
@@ -136,16 +135,36 @@ $driver->fromResource($resource);
 $driver->fromStream($psrStream);
 ```
 
-All `from*` methods return `static` for fluent chaining.
+All `from*` methods return `static` for fluent chaining. A failed load leaves
+the previous image untouched; a successful one resets the output quality.
 
+The format is recognised from the first bytes of the data, never from its name,
+and only the decoder of that format is used: SVG, MVG, PostScript, camera RAW or
+video files are refused.
+
+### Images from a URL
+
+`fromUrl()` can be given a URL chosen by a user:
+
+- only `http` and `https`, and only hosts whose addresses are all public
+  (no loopback, private network or cloud metadata address);
+- redirects are not followed;
+- 64 MiB and 30 seconds at most, headers included, 10 seconds of silence;
+- error messages contain neither the credentials nor the query string.
+
+For an internal server, redirects or other limits, download the file with the
+HTTP client of your choice and call `fromString()`.
 ### Guarding against oversized uploads
 
 `limitPixels()` is opt-in and off by default — no hardcoded ceiling, so
 legitimately huge images keep working for consumers that don't call it.
-When set, it inspects the image *header* before decoding (never the fully
+When set, it inspects the image *headers* before decoding (never the fully
 decoded image), so the check can actually prevent the memory spike instead
-of running after it already happened.
+of running after it already happened. Every frame of an animation and every
+page of a TIFF counts. An image whose headers cannot be read is refused.
 
+**Set it whenever the file comes from a user**: a few hundred bytes can announce
+a gigantic image, and running out of memory cannot be caught in PHP.
 ```php
 use G\Image\Exception\ImageLimitExceededException;
 
@@ -427,9 +446,16 @@ $exif = $driver->getExif(); // array<string, mixed>
 $iptc = $driver->getIptc(); // array<string, mixed>
 
 // Strip all embedded metadata before publishing
-$driver->stripMetadata(); // removes EXIF, IPTC, XMP, ICC profiles
+$driver->stripMetadata(); // removes EXIF (GPS...), IPTC, XMP, comments, ICC profiles
 ```
 
+The EXIF orientation is applied and the colours are converted to sRGB before the
+metadata are removed, so that the picture looks the same: width and height may be
+swapped (`GDDriver` needs `ext-exif` to know the orientation, and never reads the
+colour profiles). Without this call, `ImagickDriver` writes the metadata of the source back
+to the output; `GDDriver` never does.
+
+CMYK images are converted to sRGB when loaded by `ImagickDriver`.
 ---
 
 ## Animation (ImagickDriver)

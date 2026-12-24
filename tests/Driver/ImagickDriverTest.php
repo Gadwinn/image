@@ -254,7 +254,7 @@ final class ImagickDriverTest extends TestCase
     public function testToStreamWritesToPsrStream(): void
     {
         $stream = $this->createMock(StreamInterface::class);
-        $stream->expects(self::once())->method('write')->willReturn(0);
+        $stream->expects(self::once())->method('write')->willReturnCallback(strlen(...));
 
         $this->loaded()->toPng()->toStream($stream);
     }
@@ -1696,5 +1696,18 @@ final class ImagickDriverTest extends TestCase
         $png = (new ImagickDriver())->fromBlank(200, 200, Color::fromRgba(10, 20, 30, 1.0))->toPng()->toString();
 
         self::assertLessThan(10_000, strlen($png));
+    }
+
+    public function testLoadsABmpWhateverItsHeaderVersion(): void
+    {
+        foreach (['BMP', 'BMP2', 'BMP3'] as $format) {
+            $image = new Imagick();
+            $image->newImage(7, 5, 'red', $format);
+
+            $driver = (new ImagickDriver())->fromString($image->getImageBlob());
+
+            $this->assertSame([7, 5], [$driver->getWidth(), $driver->getHeight()], $format);
+            $this->assertStringStartsWith('BM', $driver->toString(), $format);
+        }
     }
 }

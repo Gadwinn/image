@@ -62,8 +62,9 @@ interface InputInterface
     /**
      * Load an image from a URL (HTTP or HTTPS).
      *
-     * Implementations are responsible for fetching the remote resource.
-     * Redirects, authentication, and timeouts are implementation-defined.
+     * The URL may come from a user: the bundled drivers only connect to public
+     * addresses, do not follow redirects, and bound the size and the duration
+     * of the download.
      *
      * @param string $url A valid HTTP or HTTPS URL pointing to an image.
      * @return static

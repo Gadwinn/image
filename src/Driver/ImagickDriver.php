@@ -28,7 +28,7 @@ use Psr\Http\Message\StreamInterface;
  * Imagick-based image driver.
  *
  * Implements the full {@see DriverInterface} contract using PHP's Imagick extension
- * (ext-imagick). Requires PHP >= 8.2 with ext-imagick enabled.
+ * (ext-imagick). Requires ext-imagick.
  *
  * Supported formats: JPEG, PNG, GIF, WebP, AVIF, TIFF, HEIC, JXL, BMP (availability
  * depends on the ImageMagick build).
@@ -46,6 +46,30 @@ final class ImagickDriver implements DriverInterface, DriverAvailabilityInterfac
 {
     use CapturesNativeWarnings;
     use ValidatesInput;
+    use WritesOutput;
+
+    // ─── Formats known to ImageMagick ──────────────────────────────────────────
+    private const MAGICK_NAMES = [
+        'JPEG' => Format::JPEG,
+        'PNG'  => Format::PNG,
+        'WEBP' => Format::WEBP,
+        'AVIF' => Format::AVIF,
+        'GIF'  => Format::GIF,
+        'BMP'  => Format::BMP,
+        'TIFF' => Format::TIFF,
+        'HEIC' => Format::HEIC,
+        'JXL'  => Format::JXL,
+    ];
+
+    // ─── Minimal sRGB ICC profile, target of the colour conversions ────────────
+    private const SRGB_PROFILE = ''
+        . 'AAAB4AAAAAAEMAAAbW50clJHQiBYWVogB+oAAQABAAAAAAAAYWNzcAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAPbWAAEA'
+        . 'AAAA0y0AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKZGVzYwAAAPwAAAAkY3BydAAA'
+        . 'ASAAAAAid3RwdAAAAUQAAAAUY2hhZAAAAVgAAAAsclhZWgAAAYQAAAAUZ1hZWgAAAZgAAAAUYlhZWgAAAawAAAAUclRSQwAAAcAA'
+        . 'AAAgZ1RSQwAAAcAAAAAgYlRSQwAAAcAAAAAgbWx1YwAAAAAAAAABAAAADGVuVVMAAAAIAAAAHABzAFIARwBCbWx1YwAAAAAAAAAB'
+        . 'AAAADGVuVVMAAAAGAAAAHABDAEMAMAAAWFlaIAAAAAAAAPbWAAEAAAAA0y1zZjMyAAAAAAABDEIAAAXe///zJQAAB5MAAP2Q///7'
+        . 'of///aIAAAPcAADAblhZWiAAAAAAAABvogAAOPUAAAOQWFlaIAAAAAAAAGKZAAC3hQAAGNpYWVogAAAAAAAAJKAAAA+EAAC2z3Bh'
+        . 'cmEAAAAAAAMAAAACZmYAAPKnAAANWQAAE9AAAApb';
 
     // ─── Default encoding quality per format ───────────────────────────────────
     private const DEFAULT_QUALITY_JPEG = 85;
@@ -96,9 +120,9 @@ final class ImagickDriver implements DriverInterface, DriverAvailabilityInterfac
     private const FULL_CIRCLE_DEG   = 360.0;
     private const STROKE_WIDTH_THIN = 1.0;
 
-    // ─── HTTP fetch timeout (seconds) ─────────────────────────────────────────
-    private const HTTP_TIMEOUT = 10;
-
+    // ─── Frame added around an image to trim it ───────────────────────────────
+    private const TRIM_BORDER = 1;
+    private const BOTH_SIDES  = 2;
     // ─── Imagick resize filter blur param ─────────────────────────────────────
     private const IMAGICK_FILTER_BLUR = 1;
 
@@ -192,9 +216,9 @@ final class ImagickDriver implements DriverInterface, DriverAvailabilityInterfac
 
         $this->imagick = $imagick;
         $this->format  = Format::PNG;
+        $this->quality = null;
         $this->exif    = [];
         $this->iptc    = [];
-
         return $this;
     }
 
@@ -227,57 +251,25 @@ final class ImagickDriver implements DriverInterface, DriverAvailabilityInterfac
 
     public function fromUrl(string $url): static
     {
-        $this->assertHttpUrl($url);
-
-        $context = stream_context_create([
-            'http'  => ['timeout' => self::HTTP_TIMEOUT, 'method' => 'GET'],
-            'https' => ['timeout' => self::HTTP_TIMEOUT, 'method' => 'GET'],
-        ]);
-
-        [$data, $warning] = $this->captureWarning(
-            static fn () => file_get_contents($url, false, $context)
-        );
-        if ($data === false) {
-            throw new ImageLoadException(
-                sprintf(
-                    'Failed to fetch image from URL: "%s".%s',
-                    $url,
-                    $warning !== null ? ' ' . $warning : '',
-                )
-            );
-        }
-
-        return $this->fromString($data);
+        return $this->fromString((new UrlFetcher())->fetch($url));
     }
 
     public function fromString(string $data): static
     {
-        $this->assertRasterSignature($data);
-        $this->assertPixelLimitFromHeader($data);
+        $format = $this->detectSignature($data);
+        $this->assertPixelLimitFromHeader($data, $format);
 
         try {
-            $imagick = new Imagick();
+            $imagick = $this->newReader($format);
             $imagick->readImageBlob($data);
-            $imagick->setIteratorIndex(0);
-            $this->assertWithinPixelLimit(
-                $imagick->getImageWidth(),
-                $imagick->getImageHeight(),
-                $imagick->getNumberImages(),
-            );
-            $imagick = $this->coalesce($imagick);
+
+            return $this->adopt($imagick);
         } catch (ImagickException $e) {
             throw new ImageLoadException(
                 'Imagick could not decode the provided image data.',
                 previous: $e,
             );
         }
-
-        $this->imagick = $imagick;
-        $this->format  = $this->detectFormatFromImagick();
-        $this->exif    = $this->readExif();
-        $this->iptc    = $this->readIptc();
-
-        return $this;
     }
 
     public function fromBase64(string $data): static
@@ -293,23 +285,11 @@ final class ImagickDriver implements DriverInterface, DriverAvailabilityInterfac
     public function fromBlob(mixed $blob): static
     {
         if ($blob instanceof Imagick) {
-            // Already decoded: only the existing dimensions can be checked, the
-            // memory allocation (if any) already happened in the caller's code.
-            $this->assertWithinPixelLimit($blob->getImageWidth(), $blob->getImageHeight(), $blob->getNumberImages());
-
             try {
-                $imagick = clone $blob;
-                $imagick->setIteratorIndex(0);
-                $this->imagick = $this->coalesce($imagick);
+                return $this->adopt(clone $blob);
             } catch (ImagickException $e) {
                 throw new ImageLoadException('Imagick could not read the provided instance.', previous: $e);
             }
-
-            $this->format = $this->detectFormatFromImagick();
-            $this->exif   = $this->readExif();
-            $this->iptc   = [];
-
-            return $this;
         }
 
         if (is_string($blob)) {
@@ -397,20 +377,14 @@ final class ImagickDriver implements DriverInterface, DriverAvailabilityInterfac
             );
         }
 
-        $data = $this->toString();
-        [$result, $warning] = $this->captureWarning(static fn () => fwrite($resource, $data));
-        if ($result === false) {
-            throw new ImageSaveException(
-                'Failed to write image data to the resource.' . ($warning !== null ? ' ' . $warning : '')
-            );
-        }
+        $this->writeToResource($resource, $this->toString());
 
         return $this;
     }
 
     public function toStream(StreamInterface $stream): static
     {
-        $stream->write($this->toString());
+        $this->writeToStream($stream, $this->toString());
 
         return $this;
     }
@@ -449,13 +423,7 @@ final class ImagickDriver implements DriverInterface, DriverAvailabilityInterfac
         $srcW  = $image->getImageWidth();
         $srcH  = $image->getImageHeight();
 
-        if ($width === null) {
-            /** @var int<1, max> $height */
-            $width = max(1, (int) round($srcW * $height / $srcH));
-        } elseif ($height === null) {
-            $height = max(1, (int) round($srcH * $width / $srcW));
-        }
-
+        [$width, $height] = $this->targetSize($width, $height, $srcW, $srcH, $upscale);
         $this->assertWithinPixelLimit($width, $height, $image->getNumberImages());
 
         $this->eachFrame(match ($fit) {
@@ -548,19 +516,10 @@ final class ImagickDriver implements DriverInterface, DriverAvailabilityInterfac
 
         try {
             $refPixel = $image->getImagePixelColor($refX, $refY);
-            $image->setImageBackgroundColor($refPixel);
+            $quantum  = Imagick::getQuantumRange();
+            $fuzz     = $threshold / self::CHANNEL_MAX * $quantum['quantumRangeLong'];
 
-            $quantum = Imagick::getQuantumRange();
-            $fuzz    = $threshold / self::CHANNEL_MAX * $quantum['quantumRangeLong'];
-
-            if ($image->getNumberImages() > 1) {
-                $this->trimFrames($image, $refPixel, $fuzz);
-
-                return $this;
-            }
-
-            $image->trimImage($fuzz);
-            $image->setImagePage($image->getImageWidth(), $image->getImageHeight(), 0, 0);
+            $this->trimFrames($image, $refPixel, $fuzz);
         } catch (ImagickException $e) {
             throw new ImageLoadException('Imagick failed to trim the image.', previous: $e);
         }
@@ -579,6 +538,9 @@ final class ImagickDriver implements DriverInterface, DriverAvailabilityInterfac
                 'Rotation angle must be a finite number.'
             );
         }
+
+        [$boxW, $boxH] = $this->rotatedSize($this->getWidth(), $this->getHeight(), $angle);
+        $this->assertWithinPixelLimit($boxW, $boxH, $this->getFrameCount());
 
         $bg = $background ?? Color::transparent();
 
@@ -702,7 +664,7 @@ final class ImagickDriver implements DriverInterface, DriverAvailabilityInterfac
         try {
             // brightnessContrastImage: positive = more contrast, matching our API
             $this->eachFrame(static function (Imagick $frame) use ($level): void {
-                $frame->brightnessContrastImage(0.0, (float) $level);
+                self::keepAlpha($frame, static fn () => $frame->brightnessContrastImage(0.0, (float) $level));
             });
         } catch (ImagickException $e) {
             throw new ImageLoadException('Imagick failed to adjust contrast.', previous: $e);
@@ -730,7 +692,7 @@ final class ImagickDriver implements DriverInterface, DriverAvailabilityInterfac
     {
         try {
             $this->eachFrame(static function (Imagick $frame): void {
-                $frame->negateImage(false);
+                self::keepAlpha($frame, static fn () => $frame->negateImage(false));
             });
         } catch (ImagickException $e) {
             throw new ImageLoadException('Imagick failed to negate the image.', previous: $e);
@@ -758,7 +720,10 @@ final class ImagickDriver implements DriverInterface, DriverAvailabilityInterfac
     {
         try {
             $this->eachFrame(static function (Imagick $frame): void {
-                $frame->embossImage(self::EMBOSS_RADIUS, self::EMBOSS_SIGMA);
+                self::keepAlpha(
+                    $frame,
+                    static fn () => $frame->embossImage(self::EMBOSS_RADIUS, self::EMBOSS_SIGMA),
+                );
             });
         } catch (ImagickException $e) {
             throw new ImageLoadException('Imagick failed to apply emboss.', previous: $e);
@@ -927,9 +892,8 @@ final class ImagickDriver implements DriverInterface, DriverAvailabilityInterfac
             $wmImagick = $this->framesOf($watermark->imagick)[0];
         } elseif ($watermark instanceof OutputInterface) {
             try {
-                $wmData = $watermark->toString();
-                $this->assertRasterSignature($wmData);
-                $wmImagick = new Imagick();
+                $wmData    = $watermark->toString();
+                $wmImagick = $this->newReader($this->detectSignature($wmData));
                 $wmImagick->readImageBlob($wmData);
             } catch (ImagickException $e) {
                 throw new ImageLoadException('Failed to load watermark image.', previous: $e);
@@ -1146,6 +1110,11 @@ final class ImagickDriver implements DriverInterface, DriverAvailabilityInterfac
             );
         }
 
+        // Both ends of a full turn are the same point: ImageMagick draws nothing
+        if (abs($endAngle - $startAngle) >= self::FULL_CIRCLE_DEG) {
+            return $this->ellipse($cx, $cy, $width, $height, $stroke, $fill);
+        }
+
         $this->requireImage();
         $rx    = $width  / self::CENTER_DIVISOR;
         $ry    = $height / self::CENTER_DIVISOR;
@@ -1252,6 +1221,24 @@ final class ImagickDriver implements DriverInterface, DriverAvailabilityInterfac
 
     public function stripMetadata(): static
     {
+        try {
+            $this->eachFrame(function (Imagick $frame): void {
+                // Both live in the metadata: applied before being removed, so
+                // that the image keeps its orientation and its colours.
+                $frame->autoOrient();
+                $this->convertToSrgb($frame);
+
+                $frame->stripImage();
+                $frame->setImagePage($frame->getImageWidth(), $frame->getImageHeight(), 0, 0);
+
+                foreach (array_keys($frame->getImageProperties('*')) as $property) {
+                    $frame->deleteImageProperty((string) $property);
+                }
+            });
+        } catch (ImagickException $e) {
+            throw new ImageLoadException('Imagick failed to remove the metadata.', previous: $e);
+        }
+
         $this->exif = [];
         $this->iptc = [];
 
@@ -1476,20 +1463,8 @@ final class ImagickDriver implements DriverInterface, DriverAvailabilityInterfac
         }
 
         $available = (new Imagick())->queryFormats();
-        $check     = [
-            'JPEG' => Format::JPEG,
-            'PNG'  => Format::PNG,
-            'WEBP' => Format::WEBP,
-            'AVIF' => Format::AVIF,
-            'GIF'  => Format::GIF,
-            'BMP'  => Format::BMP,
-            'TIFF' => Format::TIFF,
-            'HEIC' => Format::HEIC,
-            'JXL'  => Format::JXL,
-        ];
-
         $cached = [];
-        foreach ($check as $imagickFmt => $format) {
+        foreach (self::MAGICK_NAMES as $imagickFmt => $format) {
             if (in_array($imagickFmt, $available, strict: true)) {
                 $cached[] = $format;
             }
@@ -1515,7 +1490,7 @@ final class ImagickDriver implements DriverInterface, DriverAvailabilityInterfac
         $clone->quality = $this->quality;
         $clone->exif    = $this->exif;
         $clone->iptc    = $this->iptc;
-
+        $clone->maxPixels = $this->maxPixels;
         return $clone;
     }
 
@@ -1563,26 +1538,58 @@ final class ImagickDriver implements DriverInterface, DriverAvailabilityInterfac
             return;
         }
 
-        $pixelCount = $width * $height * max(1, $frames);
-        if ($pixelCount > $this->maxPixels) {
-            throw new ImageLimitExceededException($pixelCount, $this->maxPixels);
-        }
+        $this->assertPixelCount((float) $width * $height * max(1, $frames), $this->maxPixels);
     }
 
     /**
-     * Enforce the pixel limit from the header of encoded image data, without decoding it.
+     * Pixels held in memory once the image is decoded and coalesced.
      *
-     * The dimensions are read by PHP itself first (getimagesizefromstring() only
-     * parses the header and knows the common formats), then by
-     * {@see Imagick::pingImageBlob()} for the others: depending on its version
-     * and security policy, ImageMagick may refuse to ping an oversized or
-     * truncated image, which must not hide the limit violation.
-     * Silently returns when the header cannot be parsed: the subsequent
-     * decode call is responsible for surfacing that failure with a clear message.
+     * Every frame announces its own dimensions, which may differ from those
+     * of the canvas and of the first frame.
+     *
+     * @throws ImagickException
+     */
+    private function countPixels(Imagick $image): float
+    {
+        $image->setIteratorIndex(0);
+        $page   = $image->getImagePage();
+        $frames = $image->getNumberImages();
+        $canvas = $this->isCoalesced($image) ? (float) $page['width'] * $page['height'] * $frames : 0.0;
+        $total  = 0.0;
+
+        for ($i = 0; $i < $frames; $i++) {
+            $image->setIteratorIndex($i);
+            $total += (float) $image->getImageWidth() * $image->getImageHeight();
+        }
+
+        $image->setIteratorIndex(0);
+
+        return max($canvas, $total);
+    }
+
+    /**
+     * Tell whether the frames are laid on a canvas: animations, and GIF whose
+     * only frame may be smaller than the screen it is shown on.
+     *
+     * @throws ImagickException
+     */
+    private function isCoalesced(Imagick $image): bool
+    {
+        return $image->getNumberImages() > 1 || strtoupper($image->getImageFormat()) === Format::GIF->label();
+    }
+
+    /**
+     * Enforce the pixel limit from the headers of encoded image data, without decoding it.
+     *
+     * The dimensions are first read by PHP (getimagesizefromstring()): depending
+     * on its version and security policy, ImageMagick may refuse to ping an
+     * oversized image, which must not hide the limit violation. PHP only knows
+     * the first frame: {@see Imagick::pingImageBlob()} then counts them all.
      *
      * @throws ImageLimitExceededException When a pixel limit is configured and exceeded.
+     * @throws ImageLoadException When the dimensions cannot be read, so cannot be checked.
      */
-    private function assertPixelLimitFromHeader(string $data): void
+    private function assertPixelLimitFromHeader(string $data, Format $format): void
     {
         if ($this->maxPixels === null) {
             return;
@@ -1590,54 +1597,143 @@ final class ImagickDriver implements DriverInterface, DriverAvailabilityInterfac
 
         [$info] = $this->captureWarning(static fn () => getimagesizefromstring($data));
         if (is_array($info)) {
-            $this->assertWithinPixelLimit((int) $info[0], (int) $info[1]);
-
-            return;
+            $this->assertWithinPixelLimit($info[0], $info[1]);
         }
 
         try {
-            $probe = new Imagick();
+            $probe = $this->newReader($format);
             $probe->pingImageBlob($data);
-            $this->assertWithinPixelLimit($probe->getImageWidth(), $probe->getImageHeight());
-        } catch (ImagickException) {
-            // Header could not be parsed; let the subsequent decode call report it.
+            $this->assertPixelCount($this->countPixels($probe), $this->maxPixels);
+        } catch (ImagickException $e) {
+            throw new ImageLoadException('Imagick could not read the header of the image.', previous: $e);
         }
     }
 
     /**
-     * Detect the image format from the currently loaded Imagick instance.
+     * Empty Imagick instance that only reads the given format: ImageMagick
+     * would otherwise choose the decoder itself, from the content.
      *
-     * @throws ImageLoadException When the format cannot be determined or is unsupported.
+     * @throws ImageLoadException When ImageMagick does not know the format.
      */
-    private function detectFormatFromImagick(): Format
+    private function newReader(Format $format): Imagick
     {
-        $fmt = strtoupper($this->requireImage()->getImageFormat());
+        $name = (string) array_search($format, self::MAGICK_NAMES, strict: true);
 
-        foreach (Format::cases() as $candidate) {
-            if ($this->formatToImagickString($candidate) === $fmt) {
-                return $candidate;
+        if (Imagick::queryFormats($name) === []) {
+            throw new ImageLoadException(sprintf('This Imagick build cannot read %s images.', $format->label()));
+        }
+
+        $imagick = new Imagick();
+        $imagick->setFormat($name);
+
+        return $imagick;
+    }
+
+    /**
+     * Make a decoded image the current one, ready for the operations.
+     *
+     * The state is assigned last: a failure leaves the previous image untouched.
+     *
+     * @throws ImagickException
+     * @throws ImageLoadException When its format is not supported.
+     * @throws ImageLimitExceededException When the limit is configured and exceeded.
+     */
+    private function adopt(Imagick $imagick): static
+    {
+        $this->assertPixelCount($this->countPixels($imagick), $this->maxPixels);
+
+        $format  = $this->detectFormat($imagick);
+        $exif    = $format === Format::JPEG ? $this->readExif($imagick) : [];
+        $iptc    = $this->readIptc($imagick);
+
+        // Images taken out of their reader: the format set on an Imagick
+        // instance would win over the one chosen by toJpeg(), toPng()...
+        $imagick = $this->coalesce($this->sequence($this->framesOf($imagick)));
+
+        // Drawing, compositing and most output formats expect RGB colours
+        $frames = $imagick->getNumberImages();
+        for ($i = 0; $i < $frames; $i++) {
+            $imagick->setIteratorIndex($i);
+            if ($imagick->getImageColorspace() === Imagick::COLORSPACE_CMYK) {
+                $this->convertToSrgb($imagick);
             }
         }
 
-        throw new ImageLoadException(sprintf('Unsupported image format: "%s".', $fmt));
+        $imagick->setIteratorIndex(0);
+
+        $this->imagick = $imagick;
+        $this->format  = $format;
+        $this->quality = null;
+        $this->exif    = $exif;
+        $this->iptc    = $iptc;
+
+        return $this;
     }
 
     /**
-     * Read EXIF properties from the loaded Imagick instance (JPEG only).
+     * Convert a frame to sRGB, the colour space assumed when no profile is embedded.
      *
-     * Returns an empty array for non-JPEG formats or when no properties are found.
+     * @throws ImagickException
+     */
+    private function convertToSrgb(Imagick $frame): void
+    {
+        if ($frame->getImageProfiles('icc') !== []) {
+            try {
+                $frame->profileImage('icc', (string) base64_decode(self::SRGB_PROFILE, strict: true));
+            } catch (ImagickException) {
+                // Unusable profile (truncated, made for another colour space): browsers ignore it as well
+            }
+
+            $frame->removeImageProfile('icc');
+        }
+
+        if ($frame->getImageColorspace() === Imagick::COLORSPACE_CMYK) {
+            $frame->transformImageColorspace(Imagick::COLORSPACE_SRGB);
+        }
+    }
+
+    /**
+     * Run a filter on the colours of a frame, leaving its transparency as it is.
+     *
+     * @param Closure(): mixed $filter
+     *
+     * @throws ImagickException
+     */
+    private static function keepAlpha(Imagick $frame, Closure $filter): void
+    {
+        $original = $frame->getImageAlphaChannel() ? $frame->getImage() : null;
+        $filter();
+
+        if ($original !== null) {
+            $frame->compositeImage($original, Imagick::COMPOSITE_COPYOPACITY, 0, 0);
+        }
+    }
+
+    /**
+     * Format of a decoded image.
+     *
+     * @throws ImagickException
+     * @throws ImageLoadException When the format is unsupported.
+     */
+    private function detectFormat(Imagick $image): Format
+    {
+        // ImageMagick names a BMP after its header version: BMP2 or BMP3 (the usual one)
+        $name = (string) preg_replace('/^BMP[23]$/D', 'BMP', strtoupper($image->getImageFormat()));
+
+        return self::MAGICK_NAMES[$name]
+            ?? throw new ImageLoadException(sprintf('Unsupported image format: "%s".', $name));
+    }
+
+    /**
+     * Read the EXIF properties of a JPEG.
      *
      * @return array<string, mixed>
      */
-    private function readExif(): array
+    private function readExif(Imagick $image): array
     {
-        if ($this->imagick === null || $this->format !== Format::JPEG) {
-            return [];
-        }
-
         try {
             /** @var array<string, string> $raw */
-            $raw    = $this->imagick->getImageProperties('exif:*');
+            $raw    = $image->getImageProperties('exif:*');
             $result = [];
 
             foreach ($raw as $key => $value) {
@@ -1697,20 +1793,11 @@ final class ImagickDriver implements DriverInterface, DriverAvailabilityInterfac
      */
     private function formatToImagickString(Format $format): string
     {
-        return match ($format) {
-            Format::JPEG => 'JPEG',
-            Format::PNG  => 'PNG',
-            Format::WEBP => 'WEBP',
-            Format::AVIF => 'AVIF',
-            Format::GIF  => 'GIF',
-            Format::BMP  => 'BMP',
-            Format::TIFF => 'TIFF',
-            Format::HEIC => 'HEIC',
-            Format::JXL  => 'JXL',
-            default      => throw new UnsupportedFormatException(
-                sprintf('Format "%s" is not supported by the Imagick driver.', $format->value)
-            ),
-        };
+        $name = array_search($format, self::MAGICK_NAMES, strict: true);
+
+        return is_string($name) ? $name : throw new UnsupportedFormatException(
+            sprintf('Format "%s" is not supported by the Imagick driver.', $format->value)
+        );
     }
 
     /**
@@ -1729,18 +1816,14 @@ final class ImagickDriver implements DriverInterface, DriverAvailabilityInterfac
     }
 
     /**
-     * Read the IPTC profile of the loaded image, keyed like iptcparse().
+     * Read the IPTC profile of an image, keyed like iptcparse().
      *
      * @return array<string, mixed>
      */
-    private function readIptc(): array
+    private function readIptc(Imagick $image): array
     {
-        if ($this->imagick === null) {
-            return [];
-        }
-
         try {
-            $profiles = $this->imagick->getImageProfiles('iptc');
+            $profiles = $image->getImageProfiles('iptc');
         } catch (ImagickException) {
             return [];
         }
@@ -1828,28 +1911,25 @@ final class ImagickDriver implements DriverInterface, DriverAvailabilityInterfac
 
             try {
                 $frame->cropImage($cropW, $cropH, $fromX, $fromY);
-                $frame->setImagePage(0, 0, 0, 0);
-
-                $canvas = new Imagick();
-                $canvas->newImage($dstW, $dstH, $this->toImagickPixel(Color::transparent()), 'png');
-                $canvas->compositeImage($frame, Imagick::COMPOSITE_OVER, $toX, $toY);
+                $this->extend($frame, $dstW, $dstH, $toX, $toY, Color::transparent());
             } catch (ImagickException $e) {
                 throw new ImageLoadException('Imagick failed to resize (cover).', previous: $e);
             }
 
-            return $canvas;
+            return $frame;
         }
 
-        $scaledW = max(1, (int) round($srcW * $ratio));
-        $scaledH = max(1, (int) round($srcH * $ratio));
+        // Cropped first: scaling a 1×60000 source to cover 300×300 would
+        // otherwise go through a 300×18000000 image.
+        $cropW = max(1, min($srcW, (int) round($dstW / $ratio)));
+        $cropH = max(1, min($srcH, (int) round($dstH / $ratio)));
 
-        [$cropX, $cropY] = $position->toOffset($scaledW, $scaledH, $dstW, $dstH);
-        $cropX = max(0, $cropX);
-        $cropY = max(0, $cropY);
+        [$cropX, $cropY] = $position->toOffset($srcW, $srcH, $cropW, $cropH);
 
         try {
-            $frame->resizeImage($scaledW, $scaledH, Imagick::FILTER_LANCZOS, self::IMAGICK_FILTER_BLUR);
-            $frame->cropImage($dstW, $dstH, $cropX, $cropY);
+            $frame->cropImage($cropW, $cropH, $cropX, $cropY);
+            $frame->setImagePage(0, 0, 0, 0);
+            $frame->resizeImage($dstW, $dstH, Imagick::FILTER_LANCZOS, self::IMAGICK_FILTER_BLUR);
             $frame->setImagePage($dstW, $dstH, 0, 0);
         } catch (ImagickException $e) {
             throw new ImageLoadException('Imagick failed to resize (cover).', previous: $e);
@@ -1881,17 +1961,33 @@ final class ImagickDriver implements DriverInterface, DriverAvailabilityInterfac
         try {
             $frame->resizeImage($fitW, $fitH, Imagick::FILTER_LANCZOS, self::IMAGICK_FILTER_BLUR);
 
-            $bg     = $background ?? Color::transparent();
-            $canvas = new Imagick();
-            $canvas->newImage($dstW, $dstH, $this->toImagickPixel($bg), 'png');
-            $canvas->compositeImage($frame, Imagick::COMPOSITE_OVER, $offsetX, $offsetY);
+            $this->extend($frame, $dstW, $dstH, $offsetX, $offsetY, $background ?? Color::transparent());
         } catch (ImagickException $e) {
             throw new ImageLoadException('Imagick failed to resize (contain).', previous: $e);
         }
 
-        return $canvas;
+        return $frame;
     }
 
+    /**
+     * Enlarge the canvas of a frame, which is laid at ($x, $y) over the background.
+     *
+     * The frame itself is extended, not copied to a new canvas: its colour
+     * profile, metadata and timing are kept.
+     *
+     * @throws ImagickException
+     */
+    private function extend(Imagick $frame, int $width, int $height, int $x, int $y, Color $background): void
+    {
+        if (!$frame->getImageAlphaChannel()) {
+            $frame->setImageAlphaChannel(Imagick::ALPHACHANNEL_SET);
+        }
+
+        $frame->setImageBackgroundColor($this->toImagickPixel($background));
+        $frame->setImageCompose(Imagick::COMPOSITE_OVER);
+        $frame->extentImage($width, $height, -$x, -$y);
+        $frame->setImagePage($width, $height, 0, 0);
+    }
     // ─── Frame helpers ────────────────────────────────────────────────────────
 
     /**
@@ -1956,15 +2052,34 @@ final class ImagickDriver implements DriverInterface, DriverAvailabilityInterfac
         $bottom = 0;
 
         foreach ($this->framesOf($image) as $frame) {
-            $frame->setImageBackgroundColor($reference);
-            $frame->trimImage($fuzz);
-            $page   = $frame->getImagePage();
-            $left   = min($left, $page['x']);
-            $top    = min($top, $page['y']);
-            $right  = max($right, $page['x'] + $frame->getImageWidth());
-            $bottom = max($bottom, $page['y'] + $frame->getImageHeight());
+            // trimImage() compares with the corners of the image: framed by the
+            // reference colour, all of them are the one that was asked for.
+            $framed = new Imagick();
+            $framed->newImage(
+                $frame->getImageWidth() + self::TRIM_BORDER * self::BOTH_SIDES,
+                $frame->getImageHeight() + self::TRIM_BORDER * self::BOTH_SIDES,
+                $reference,
+                'png',
+            );
+            $framed->setImageAlphaChannel(Imagick::ALPHACHANNEL_SET);
+            $framed->compositeImage($frame, Imagick::COMPOSITE_COPY, self::TRIM_BORDER, self::TRIM_BORDER);
+            $framed->trimImage($fuzz);
+
+            $page = $framed->getImagePage();
+            // Uniform frame: nothing is left of it
+            if ($page['x'] < 0 || $page['y'] < 0) {
+                continue;
+            }
+
+            $left   = min($left, $page['x'] - self::TRIM_BORDER);
+            $top    = min($top, $page['y'] - self::TRIM_BORDER);
+            $right  = max($right, $page['x'] - self::TRIM_BORDER + $framed->getImageWidth());
+            $bottom = max($bottom, $page['y'] - self::TRIM_BORDER + $framed->getImageHeight());
         }
 
+        if ($right <= $left || $bottom <= $top) {
+            return;
+        }
         $width  = $right - $left;
         $height = $bottom - $top;
 
@@ -2028,7 +2143,12 @@ final class ImagickDriver implements DriverInterface, DriverAvailabilityInterfac
      */
     private function coalesce(Imagick $image): Imagick
     {
-        if ($image->getNumberImages() <= 1) {
+        $image->setIteratorIndex(0);
+
+        if (!$this->isCoalesced($image)) {
+            // A position on a larger page (PNG "oFFs" chunk) would shift every crop
+            $image->setImagePage(0, 0, 0, 0);
+
             return $image;
         }
 
