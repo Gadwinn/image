@@ -24,7 +24,7 @@ use Psr\Http\Message\StreamInterface;
  * GD-based image driver.
  *
  * Implements the full {@see DriverInterface} contract using PHP's built-in GD
- * extension. Requires PHP >= 8.2 with `ext-gd` enabled.
+ * extension (`ext-gd`).
  *
  * Supported formats: JPEG, PNG, GIF, WebP (if compiled), AVIF (PHP 8.1+), BMP (PHP 7.2+).
  * Not supported: TIFF, HEIC, JXL (throw {@see UnsupportedFormatException}).
@@ -36,10 +36,29 @@ final class GDDriver implements DriverInterface, DriverAvailabilityInterface
 {
     use CapturesNativeWarnings;
     use ValidatesInput;
+    use WritesOutput;
 
     // ─── GD alpha (0 = opaque, 127 = transparent) ─────────────────────────────
     private const GD_ALPHA_TRANSPARENT = 127;
 
+    // ─── True colour pixel: alpha in the high byte, then RGB ──────────────────
+    private const GD_ALPHA_SHIFT = 24;
+    private const RED_SHIFT      = 16;
+    private const GREEN_SHIFT    =  8;
+    private const GD_RGB_MASK    = 0xFFFFFF;
+
+    // ─── GIF: one colour out of 256 stands for the transparent pixels ─────────
+    private const GIF_COLORS          = 255;
+    private const GIF_ALPHA_THRESHOLD = 64;
+
+    /** EXIF orientation => clockwise rotation, then mirror, showing the picture upright. */
+    private const EXIF_ANGLES = [3 => 180.0, 5 => 90.0, 6 => 90.0, 7 => 90.0, 8 => 270.0];
+    private const EXIF_FLIPS  = [
+        2 => Flip::HORIZONTAL,
+        4 => Flip::VERTICAL,
+        5 => Flip::HORIZONTAL,
+        7 => Flip::VERTICAL,
+    ];
     // ─── Default encoding quality per format ───────────────────────────────────
     private const DEFAULT_QUALITY_JPEG = 85;
     private const DEFAULT_QUALITY_WEBP = 80;
@@ -64,14 +83,9 @@ final class GDDriver implements DriverInterface, DriverAvailabilityInterface
     private const PERCENTAGE_DIVISOR = 100;
     private const CENTER_DIVISOR     =   2;
     private const NO_SCALE           = 1.0;
-    private const MIN_DIMENSION      =   1;
-
     // ─── Color channel max ─────────────────────────────────────────────────────
     private const CHANNEL_MAX  = 255;
     private const ALPHA_OPAQUE = 1.0;
-
-    // ─── HTTP fetch timeout (seconds) ─────────────────────────────────────────
-    private const HTTP_TIMEOUT = 10;
 
     // ─── Built-in bitmap font index range (imagestring/imagefontwidth/height) ─
     private const BUILTIN_FONT_MIN = 1;
@@ -161,10 +175,10 @@ final class GDDriver implements DriverInterface, DriverAvailabilityInterface
         $this->assertWithinPixelLimit($width, $height);
 
         $this->image  = $this->createCanvas($width, $height, $background);
-        $this->format = Format::PNG;
-        $this->exif   = [];
-        $this->iptc   = [];
-
+        $this->format  = Format::PNG;
+        $this->quality = null;
+        $this->exif    = [];
+        $this->iptc    = [];
         return $this;
     }
 
@@ -192,55 +206,25 @@ final class GDDriver implements DriverInterface, DriverAvailabilityInterface
             );
         }
 
-        $this->loadRawData($data);
-        $this->format = $this->detectFormat($data);
-        $this->exif   = [];
-        $this->iptc   = $this->readIptc($data);
-
-        if ($this->format === Format::JPEG && function_exists('exif_read_data')) {
-            // A warning here is routine (e.g. no EXIF segment) and never an error:
-            // it is captured only to be discarded, never escalated into a failure.
-            [$raw] = $this->captureWarning(static fn () => exif_read_data($path));
-            /** @var array<string, mixed> $safe */
-            $safe = is_array($raw) ? $raw : [];
-            $this->exif = $safe;
-        }
-
-        return $this;
+        return $this->fromString($data);
     }
 
     public function fromUrl(string $url): static
     {
-        $this->assertHttpUrl($url);
-
-        $context = stream_context_create([
-            'http'  => ['timeout' => self::HTTP_TIMEOUT, 'method' => 'GET'],
-            'https' => ['timeout' => self::HTTP_TIMEOUT, 'method' => 'GET'],
-        ]);
-
-        [$data, $warning] = $this->captureWarning(
-            static fn () => file_get_contents($url, false, $context)
-        );
-        if ($data === false) {
-            throw new ImageLoadException(
-                sprintf(
-                    'Failed to fetch image from URL: "%s".%s',
-                    $url,
-                    $warning !== null ? ' ' . $warning : '',
-                )
-            );
-        }
-
-        return $this->fromString($data);
+        return $this->fromString((new UrlFetcher())->fetch($url));
     }
 
     public function fromString(string $data): static
     {
-        $this->loadRawData($data);
-        $this->format = $this->detectFormat($data);
-        $this->exif   = [];
-        $this->iptc   = $this->readIptc($data);
+        $format = $this->detectSignature($data);
+        $image  = $this->decode($data, $format);
 
+        // Assigned last: a failure above leaves the previous image untouched.
+        $this->image   = $image;
+        $this->format  = $format;
+        $this->quality = null;
+        $this->exif    = $format === Format::JPEG ? $this->readExif($data) : [];
+        $this->iptc    = $this->readIptc($data);
         return $this;
     }
 
@@ -278,10 +262,10 @@ final class GDDriver implements DriverInterface, DriverAvailabilityInterface
             // memory allocation (if any) already happened in the caller's code.
             $this->assertWithinPixelLimit(imagesx($blob), imagesy($blob));
 
-            $this->image  = $blob;
-            $this->exif   = [];
-            $this->iptc   = [];
-
+            $this->image   = $this->toTrueColor($blob);
+            $this->quality = null;
+            $this->exif    = [];
+            $this->iptc    = [];
             return $this;
         }
 
@@ -370,20 +354,14 @@ final class GDDriver implements DriverInterface, DriverAvailabilityInterface
             );
         }
 
-        $data = $this->toString();
-        [$result, $warning] = $this->captureWarning(static fn () => fwrite($resource, $data));
-        if ($result === false) {
-            throw new ImageSaveException(
-                'Failed to write image data to the resource.' . ($warning !== null ? ' ' . $warning : '')
-            );
-        }
+        $this->writeToResource($resource, $this->toString());
 
         return $this;
     }
 
     public function toStream(StreamInterface $stream): static
     {
-        $stream->write($this->toString());
+        $this->writeToStream($stream, $this->toString());
 
         return $this;
     }
@@ -422,12 +400,7 @@ final class GDDriver implements DriverInterface, DriverAvailabilityInterface
         $srcW = imagesx($src);
         $srcH = imagesy($src);
 
-        if ($width === null) {
-            $width = max(self::MIN_DIMENSION, (int) round($srcW * $height / $srcH));
-        } elseif ($height === null) {
-            $height = max(self::MIN_DIMENSION, (int) round($srcH * $width / $srcW));
-        }
-
+        [$width, $height] = $this->targetSize($width, $height, $srcW, $srcH, $upscale);
         $this->image = match ($fit) {
             Fit::FILL    => $this->resizeFill($src, $srcW, $srcH, $width, $height, $upscale),
             Fit::COVER   => $this->resizeCover($src, $srcW, $srcH, $width, $height, $position, $upscale),
@@ -508,57 +481,81 @@ final class GDDriver implements DriverInterface, DriverAvailabilityInterface
 
         [$refX, $refY] = $corner->toOffset($w, $h, 1, 1);
 
-        $refIndex = imagecolorat($src, $refX, $refY);
-        if ($refIndex === false) {
-            throw new ImageLoadException('Failed to sample the reference pixel for trim.');
+        $reference = (int) imagecolorat($src, $refX, $refY);
+
+        $top = 0;
+        while ($top < $h && !$this->differsInRow($src, $top, $reference, $threshold)) {
+            $top++;
         }
 
-        $ref  = imagecolorsforindex($src, $refIndex);
-        $refR = $ref['red'];
-        $refG = $ref['green'];
-        $refB = $ref['blue'];
+        // Uniform image: nothing to keep, nothing to trim
+        if ($top === $h) {
+            return $this;
+        }
 
-        $left   = $w;
-        $top    = $h;
-        $right  = 0;
-        $bottom = 0;
+        $bottom = $h - 1;
+        while (!$this->differsInRow($src, $bottom, $reference, $threshold)) {
+            $bottom--;
+        }
 
-        for ($py = 0; $py < $h; $py++) {
-            for ($px = 0; $px < $w; $px++) {
-                $idx = imagecolorat($src, $px, $py);
-                if ($idx === false) {
-                    continue;
+        $left  = $w - 1;
+        $right = 0;
+        for ($py = $top; $py <= $bottom; $py++) {
+            for ($px = 0; $px < $left; $px++) {
+                if ($this->differs((int) imagecolorat($src, $px, $py), $reference, $threshold)) {
+                    $left = $px;
                 }
+            }
 
-                $c    = imagecolorsforindex($src, $idx);
-                $diff = max(
-                    abs($c['red']   - $refR),
-                    abs($c['green'] - $refG),
-                    abs($c['blue']  - $refB),
-                );
-
-                if ($diff > $threshold) {
-                    if ($px < $left) {
-                        $left   = $px;
-                    }
-                    if ($py < $top) {
-                        $top    = $py;
-                    }
-                    if ($px > $right) {
-                        $right  = $px;
-                    }
-                    if ($py > $bottom) {
-                        $bottom = $py;
-                    }
+            for ($px = $w - 1; $px > $right; $px--) {
+                if ($this->differs((int) imagecolorat($src, $px, $py), $reference, $threshold)) {
+                    $right = $px;
                 }
             }
         }
 
-        if ($right < $left || $bottom < $top) {
-            return $this;
+        return $this->crop($right - $left + 1, $bottom - $top + 1, $left, $top);
+    }
+
+    private function differsInRow(GdImage $image, int $y, int $reference, int $threshold): bool
+    {
+        for ($x = imagesx($image) - 1; $x >= 0; $x--) {
+            if ($this->differs((int) imagecolorat($image, $x, $y), $reference, $threshold)) {
+                return true;
+            }
         }
 
-        return $this->crop($right - $left + 1, $bottom - $top + 1, $left, $top);
+        return false;
+    }
+
+    /**
+     * Tell whether a channel of two true colour pixels, alpha included, differs by more than $threshold.
+     */
+    private function differs(int $color, int $reference, int $threshold): bool
+    {
+        if ($color === $reference) {
+            return false;
+        }
+
+        $alpha          = $color >> self::GD_ALPHA_SHIFT;
+        $referenceAlpha = $reference >> self::GD_ALPHA_SHIFT;
+
+        // The colour of a transparent pixel cannot be seen
+        if ($alpha === self::GD_ALPHA_TRANSPARENT && $referenceAlpha === self::GD_ALPHA_TRANSPARENT) {
+            return false;
+        }
+
+        return max(
+            abs($alpha - $referenceAlpha) * self::CHANNEL_MAX / self::GD_ALPHA_TRANSPARENT,
+            abs(self::channel($color, self::RED_SHIFT) - self::channel($reference, self::RED_SHIFT)),
+            abs(self::channel($color, self::GREEN_SHIFT) - self::channel($reference, self::GREEN_SHIFT)),
+            abs(self::channel($color, 0) - self::channel($reference, 0)),
+        ) > $threshold;
+    }
+
+    private static function channel(int $color, int $shift): int
+    {
+        return $color >> $shift & self::CHANNEL_MAX;
     }
 
     // =========================================================================
@@ -573,6 +570,9 @@ final class GDDriver implements DriverInterface, DriverAvailabilityInterface
             );
         }
 
+        [$boxW, $boxH] = $this->rotatedSize($this->getWidth(), $this->getHeight(), $angle);
+        $this->assertWithinPixelLimit($boxW, $boxH);
+
         $src     = $this->requireImage();
         $bg      = $background ?? Color::transparent();
         $bgColor = $this->allocateColor($src, $bg);
@@ -583,10 +583,10 @@ final class GDDriver implements DriverInterface, DriverAvailabilityInterface
             throw new ImageLoadException('GD failed to rotate the image.');
         }
 
-        imagealphablending($result, false);
+        // Blending on: what is drawn next is laid over the image.
+        imagealphablending($result, true);
         imagesavealpha($result, true);
         $this->image = $result;
-
         return $this;
     }
 
@@ -834,7 +834,8 @@ final class GDDriver implements DriverInterface, DriverAvailabilityInterface
         if ($watermark instanceof self && $watermark->image !== null) {
             $wmImage = $watermark->image;
         } elseif ($watermark instanceof OutputInterface) {
-            $wmImage = $this->buildGdImage($watermark->toString());
+            $wmData  = $watermark->toString();
+            $wmImage = $this->decode($wmData, $this->detectSignature($wmData));
         } else {
             throw new UnsupportedOperationException(
                 'The watermark must be a GDDriver instance or implement OutputInterface.'
@@ -857,9 +858,9 @@ final class GDDriver implements DriverInterface, DriverAvailabilityInterface
      * Copy $src onto $dst at the given opacity while honouring the alpha
      * channel of $src.
      *
-     * imagecopymerge() ignores alpha: the transparent areas of a PNG
-     * watermark would come out black. The watermark is therefore first
-     * blended onto a copy of the covered area, and that area is merged back.
+     * imagecopymerge() ignores the alpha of both images. The opacity is
+     * therefore applied to the alpha of a copy of the part of the watermark
+     * that is visible, which is then blended like any other image.
      */
     private function mergeWithAlpha(GdImage $dst, GdImage $src, int $x, int $y, int $w, int $h, int $opacity): void
     {
@@ -871,10 +872,29 @@ final class GDDriver implements DriverInterface, DriverAvailabilityInterface
             return;
         }
 
-        $area = $this->createCanvas($w, $h);
-        imagecopy($area, $dst, 0, 0, $x, $y, $w, $h);
-        imagecopy($area, $src, 0, 0, 0, 0, $w, $h);
-        imagecopymerge($dst, $area, $x, $y, 0, 0, $w, $h, $opacity);
+        $left   = max(0, -$x);
+        $top    = max(0, -$y);
+        $right  = min($w, imagesx($dst) - $x);
+        $bottom = min($h, imagesy($dst) - $y);
+
+        if ($opacity === self::OPACITY_NONE || $right <= $left || $bottom <= $top) {
+            return;
+        }
+
+        $faded = $this->createCanvas($right - $left, $bottom - $top);
+        imagealphablending($faded, false);
+
+        for ($py = $top; $py < $bottom; $py++) {
+            for ($px = $left; $px < $right; $px++) {
+                $color  = (int) imagecolorat($src, $px, $py);
+                $solid  = self::GD_ALPHA_TRANSPARENT - ($color >> self::GD_ALPHA_SHIFT);
+                $alpha  = self::GD_ALPHA_TRANSPARENT - (int) round($solid * $opacity / self::OPACITY_FULL);
+                $faint  = $color & self::GD_RGB_MASK | $alpha << self::GD_ALPHA_SHIFT;
+                imagesetpixel($faded, $px - $left, $py - $top, $faint);
+            }
+        }
+
+        imagecopy($dst, $faded, $x + $left, $y + $top, 0, 0, $right - $left, $bottom - $top);
     }
 
     public function text(
@@ -1202,6 +1222,8 @@ final class GDDriver implements DriverInterface, DriverAvailabilityInterface
 
     public function stripMetadata(): static
     {
+        $this->applyOrientation();
+
         $this->exif = [];
         $this->iptc = [];
 
@@ -1316,14 +1338,6 @@ final class GDDriver implements DriverInterface, DriverAvailabilityInterface
             $formats[] = Format::BMP;
         }
 
-        if (function_exists('imagewbmp')) {
-            $formats[] = Format::WBMP;
-        }
-
-        if (function_exists('imagexbm')) {
-            $formats[] = Format::XBM;
-        }
-
         return $formats;
     }
 
@@ -1382,17 +1396,46 @@ final class GDDriver implements DriverInterface, DriverAvailabilityInterface
     }
 
     /**
-     * Decode raw binary data and store the resulting GdImage in $this->image.
+     * Turn the image as asked by its EXIF orientation, which GD neither applies nor writes.
+     */
+    private function applyOrientation(): void
+    {
+        $orientation = $this->exif['Orientation'] ?? null;
+        $orientation = is_int($orientation) ? $orientation : 0;
+
+        $angle = self::EXIF_ANGLES[$orientation] ?? null;
+        if ($angle !== null) {
+            $this->rotate($angle);
+        }
+
+        $flip = self::EXIF_FLIPS[$orientation] ?? null;
+        if ($flip !== null) {
+            $this->flip($flip);
+        }
+    }
+
+    /**
+     * Decode raw binary data, without modifying the driver state.
      *
-     * Enforces the configured pixel limit (if any) by inspecting the header
-     * via {@see getimagesizefromstring()} before decoding.
+     * GD is only given data whose header announces a known format, dimensions
+     * within the configured pixel limit, and (AVIF) plausible sizes: running
+     * out of memory inside GD ends the script, it cannot be caught.
      *
      * @throws ImageLoadException When GD cannot decode the data.
      * @throws ImageLimitExceededException When a pixel limit is configured and exceeded.
      */
-    private function loadRawData(string $data): void
+    private function decode(string $data, Format $format): GdImage
     {
-        $this->assertPixelLimitFromHeader($data);
+        if (!$this->supportsFormat($format)) {
+            throw new ImageLoadException(sprintf('GD cannot read %s images.', $format->label()));
+        }
+
+        [$info] = $this->captureWarning(static fn () => getimagesizefromstring($data));
+        if ($info === false || ($format === Format::AVIF && !AvifStructure::isSound($data))) {
+            throw new ImageLoadException(sprintf('The header of the %s image is invalid.', $format->label()));
+        }
+
+        $this->assertWithinPixelLimit($info[0], $info[1]);
 
         [$image, $warning] = $this->captureWarning(static fn () => imagecreatefromstring($data));
         if ($image === false) {
@@ -1401,30 +1444,19 @@ final class GDDriver implements DriverInterface, DriverAvailabilityInterface
             );
         }
 
-        // A palette image (GIF, 8-bit PNG) runs out of colours as soon as
-        // something is drawn on it: work in true colour.
-        if (!imageistruecolor($image)) {
-            imagepalettetotruecolor($image);
-        }
-
-        imagealphablending($image, true);
-        imagesavealpha($image, true);
-
-        $this->image = $image;
+        return $this->toTrueColor($image);
     }
 
     /**
-     * Build a GdImage from raw binary data without modifying driver state.
+     * Prepare an image for drawing.
      *
-     * @throws ImageLoadException When GD cannot decode the data.
+     * A palette image (GIF, 8-bit PNG) runs out of colours as soon as
+     * something is drawn on it: work in true colour.
      */
-    private function buildGdImage(string $data): GdImage
+    private function toTrueColor(GdImage $image): GdImage
     {
-        [$image, $warning] = $this->captureWarning(static fn () => imagecreatefromstring($data));
-        if ($image === false) {
-            throw new ImageLoadException(
-                'GD could not decode the provided image data.' . ($warning !== null ? ' ' . $warning : '')
-            );
+        if (!imageistruecolor($image)) {
+            imagepalettetotruecolor($image);
         }
 
         imagealphablending($image, true);
@@ -1446,30 +1478,7 @@ final class GDDriver implements DriverInterface, DriverAvailabilityInterface
             return;
         }
 
-        $pixelCount = $width * $height;
-        if ($pixelCount > $this->maxPixels) {
-            throw new ImageLimitExceededException($pixelCount, $this->maxPixels);
-        }
-    }
-
-    /**
-     * Enforce the pixel limit from the header of encoded image data, without decoding it.
-     *
-     * Silently returns when the header cannot be parsed: the subsequent decode
-     * call is responsible for surfacing that failure with a clear message.
-     *
-     * @throws ImageLimitExceededException When a pixel limit is configured and exceeded.
-     */
-    private function assertPixelLimitFromHeader(string $data): void
-    {
-        if ($this->maxPixels === null) {
-            return;
-        }
-
-        [$info] = $this->captureWarning(static fn () => getimagesizefromstring($data));
-        if (is_array($info)) {
-            $this->assertWithinPixelLimit((int) $info[0], (int) $info[1]);
-        }
+        $this->assertPixelCount((float) $width * $height, $this->maxPixels);
     }
 
     /**
@@ -1491,13 +1500,17 @@ final class GDDriver implements DriverInterface, DriverAvailabilityInterface
         // bound by the limit, not only the decoding of the input.
         $this->assertWithinPixelLimit($width, $height);
 
-        $canvas = imagecreatetruecolor($width, $height);
+        try {
+            [$canvas] = $this->captureWarning(static fn () => imagecreatetruecolor($width, $height));
+        } catch (\ValueError) {
+            $canvas = false;
+        }
+
         if ($canvas === false) {
             throw new ImageLoadException(
                 sprintf('GD failed to allocate a %d×%d canvas.', $width, $height)
             );
         }
-
         imagealphablending($canvas, false);
         imagesavealpha($canvas, true);
 
@@ -1563,30 +1576,33 @@ final class GDDriver implements DriverInterface, DriverAvailabilityInterface
     }
 
     /**
-     * Detect the image format from raw binary data via getimagesizefromstring().
+     * Read the EXIF data of a JPEG.
      *
-     * @throws ImageLoadException When the format cannot be determined or is unsupported.
+     * @return array<string, mixed>
      */
-    private function detectFormat(string $data): Format
+    private function readExif(string $data): array
     {
-        [$info, $warning] = $this->captureWarning(static fn () => getimagesizefromstring($data));
-        if ($info === false) {
-            throw new ImageLoadException(
-                'Could not determine the image format from the provided data.'
-                . ($warning !== null ? ' ' . $warning : '')
-            );
+        if (!function_exists('exif_read_data')) {
+            return [];
         }
 
-        $mime = $info['mime'];
-
-        try {
-            return Format::fromMimeType($mime);
-        } catch (UnsupportedFormatException $e) {
-            throw new ImageLoadException(
-                sprintf('Unsupported image format detected: "%s".', $mime),
-                previous: $e,
-            );
+        $stream = fopen('php://memory', 'r+b');
+        if ($stream === false) {
+            return [];
         }
+
+        fwrite($stream, $data);
+        rewind($stream);
+
+        // A warning here is routine (e.g. no EXIF segment) and never an error:
+        // it is captured only to be discarded, never escalated into a failure.
+        [$exif] = $this->captureWarning(static fn () => exif_read_data($stream));
+        fclose($stream);
+
+        /** @var array<string, mixed> $safe */
+        $safe = is_array($exif) ? $exif : [];
+
+        return $safe;
     }
 
     /**
@@ -1602,8 +1618,9 @@ final class GDDriver implements DriverInterface, DriverAvailabilityInterface
 
         // Always closed, even when the encoder throws: a buffer left open
         // would swallow the output of the following requests in a worker.
+        // Warnings are captured: displayed, they would end up in the image.
         try {
-            $ok = $this->renderToBuffer($image, $format, $quality);
+            [$ok] = $this->captureWarning(fn () => $this->renderToBuffer($image, $format, $quality));
         } finally {
             $data = ob_get_clean();
         }
@@ -1629,14 +1646,54 @@ final class GDDriver implements DriverInterface, DriverAvailabilityInterface
             Format::PNG  => imagepng($image, null, $quality ?? self::DEFAULT_QUALITY_PNG),
             Format::WEBP => imagewebp($image, null, $quality ?? self::DEFAULT_QUALITY_WEBP),
             Format::AVIF => imageavif($image, null, $quality ?? self::DEFAULT_QUALITY_AVIF),
-            Format::GIF  => imagegif($image),
+            Format::GIF  => imagegif($this->toGifPalette($image)),
             Format::BMP  => imagebmp($image, null, $quality === null || $quality !== 0),
             default      => false,
         };
     }
 
-    // ─── Resize helpers ───────────────────────────────────────────────────────
+    /**
+     * Copy of the image reduced to the palette of a GIF, transparency included.
+     *
+     * GIF pixels are either opaque or transparent: those at least half
+     * transparent become fully transparent. Left to itself, imagegif() drops
+     * the alpha channel and transparent areas come out black.
+     */
+    private function toGifPalette(GdImage $image): GdImage
+    {
+        $width   = imagesx($image);
+        $height  = imagesy($image);
+        $palette = $this->createCanvas($width, $height, Color::fromHex('#000000'));
+        $holes   = false;
 
+        imagealphablending($palette, false);
+        for ($y = 0; $y < $height; $y++) {
+            for ($x = 0; $x < $width; $x++) {
+                $color = (int) imagecolorat($image, $x, $y);
+                $holes = $holes || $color >> self::GD_ALPHA_SHIFT >= self::GIF_ALPHA_THRESHOLD;
+                imagesetpixel($palette, $x, $y, $color & self::GD_RGB_MASK);
+            }
+        }
+
+        imagetruecolortopalette($palette, true, self::GIF_COLORS);
+
+        if (!$holes) {
+            return $palette;
+        }
+
+        $transparent = (int) imagecolorallocate($palette, 0, 0, 0);
+        imagecolortransparent($palette, $transparent);
+        for ($y = 0; $y < $height; $y++) {
+            for ($x = 0; $x < $width; $x++) {
+                if ((int) imagecolorat($image, $x, $y) >> self::GD_ALPHA_SHIFT >= self::GIF_ALPHA_THRESHOLD) {
+                    imagesetpixel($palette, $x, $y, $transparent);
+                }
+            }
+        }
+        return $palette;
+    }
+
+    // ─── Resize helpers ───────────────────────────────────────────────────────
     private function resizeFill(
         GdImage $src,
         int $srcW,
@@ -1698,8 +1755,8 @@ final class GDDriver implements DriverInterface, DriverAvailabilityInterface
         // Clamp to avoid reading outside the source image
         $srcCropX = max(0, min($srcCropX, $srcW - 1));
         $srcCropY = max(0, min($srcCropY, $srcH - 1));
-        $srcRegW  = min($srcRegW, $srcW - $srcCropX);
-        $srcRegH  = min($srcRegH, $srcH - $srcCropY);
+        $srcRegW  = max(1, min($srcRegW, $srcW - $srcCropX));
+        $srcRegH  = max(1, min($srcRegH, $srcH - $srcCropY));
 
         $dst = $this->createCanvas($dstW, $dstH);
         imagecopyresampled($dst, $src, 0, 0, $srcCropX, $srcCropY, $dstW, $dstH, $srcRegW, $srcRegH);
@@ -1722,8 +1779,8 @@ final class GDDriver implements DriverInterface, DriverAvailabilityInterface
             $ratio = min($ratio, 1.0);
         }
 
-        $fitW    = (int) round($srcW * $ratio);
-        $fitH    = (int) round($srcH * $ratio);
+        $fitW    = max(1, (int) round($srcW * $ratio));
+        $fitH    = max(1, (int) round($srcH * $ratio));
         $offsetX = (int) (($dstW - $fitW) / self::CENTER_DIVISOR);
         $offsetY = (int) (($dstH - $fitH) / self::CENTER_DIVISOR);
 
