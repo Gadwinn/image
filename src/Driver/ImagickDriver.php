@@ -1705,7 +1705,9 @@ final class ImagickDriver implements DriverInterface, DriverAvailabilityInterfac
         $filter();
 
         if ($original !== null) {
-            $frame->compositeImage($original, Imagick::COMPOSITE_COPYOPACITY, 0, 0);
+            // Not COMPOSITE_COPYOPACITY: some releases (7.1.2) copy the brightness instead of the alpha
+            $frame->setImageAlphaChannel(Imagick::ALPHACHANNEL_OPAQUE);
+            $frame->compositeImage($original, Imagick::COMPOSITE_DSTIN, 0, 0);
         }
     }
 
