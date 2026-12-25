@@ -478,6 +478,8 @@ final class PixelResultTest extends TestCase
     {
         $image = imagecreatefromstring($data);
         self::assertNotFalse($image);
+        // GD reports the transparent colour of a palette or greyscale PNG apart from its alpha
+        imagepalettetotruecolor($image);
         $colour = imagecolorsforindex($image, (int) imagecolorat($image, $x, $y));
 
         return [$colour['red'], $colour['green'], $colour['blue'], $colour['alpha']];
